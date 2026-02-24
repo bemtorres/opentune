@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "ModernLookAndFeel.h"
+#include <BinaryData.h>
 
 class VozTuneAudioProcessorEditor  : public juce::AudioProcessorEditor,
                                      private juce::Timer
@@ -14,15 +15,18 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void timerCallback() override;
+    void mouseDown(const juce::MouseEvent& e) override;
 
 private:
     VozTuneAudioProcessor& audioProcessor;
 
-    // Imágenes
+    // ---- Splash Screen Animada ----
     juce::Image logoImage;
-    juce::Image splashImage;
-    int splashTimerCount = 0;
-    bool showSplash = true;
+    juce::Image splashImage;          // Banner PNG de presentacion
+    float splashAlpha    = 0.0f;      // Fade-in/fade-out
+    float animPhase      = 0.0f;      // Fase para particulas y grid
+    bool  showSplash     = true;
+    int   splashTimerCount = 0;
 
     // Look And Feel Premium
     ModernLookAndFeel modernLF;
@@ -50,7 +54,7 @@ private:
     juce::Label scaleLabel { "ScaleLabel", "Scale" };
     juce::Label themeLabel { "ThemeLabel", "Color Theme" };
 
-    // Para vincular la interfaz gráfica con las variables del DSP
+    // Para vincular la interfaz grafica con las variables del DSP
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ComboBoxAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
@@ -65,6 +69,8 @@ private:
     std::unique_ptr<ComboBoxAttachment> keyAttachment;
     std::unique_ptr<ComboBoxAttachment> scaleAttachment;
     std::unique_ptr<ComboBoxAttachment> themeAttachment;
+
+    void endSplash();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VozTuneAudioProcessorEditor)
 };

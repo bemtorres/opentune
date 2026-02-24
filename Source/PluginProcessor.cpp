@@ -1,6 +1,10 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#ifdef _WIN32
+#include <crtdbg.h>
+#endif
+
 VozTuneAudioProcessor::VozTuneAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
      : AudioProcessor (BusesProperties()
@@ -14,6 +18,13 @@ VozTuneAudioProcessor::VozTuneAudioProcessor()
        apvts (*this, nullptr, "Parameters", createParameterLayout())
 #endif
 {
+#ifdef _WIN32
+    // Redirigir todos los asertos de MSVC a STDERR y evitar que congelen el programa con un Popup.
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE | _CRTDBG_MODE_DEBUG);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+
+    juce::Logger::writeToLog("VozTuneAudioProcessor::VozTuneAudioProcessor() finished successfully");
 }
 
 VozTuneAudioProcessor::~VozTuneAudioProcessor() {}
@@ -34,8 +45,8 @@ void VozTuneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     currentSampleRate = sampleRate;
     
     // Configurar Buffer del Granulador a 1 Segundo (Sobrado)
-    delayBuffer.clear();
-    delayBuffer.resize((size_t)sampleRate, 0.0f);
+    delayBuffer.clearQuick();
+    delayBuffer.insertMultiple(0, 0.0f, (int)sampleRate);
     writeIndex = 0;
     
     // Inicializar cabezas lectoras espaciadas por el tamaño del grano
@@ -44,8 +55,8 @@ void VozTuneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     readIndex2 = grainSizeSamples * 0.5f; // Desfasada a la mitad para crossfade
 
     // Instanciar Echo Buffer y Reverb
-    echoBuffer.clear();
-    echoBuffer.resize((size_t)sampleRate * 2.0f, 0.0f); // 2 Segundos Máximos
+    echoBuffer.clearQuick();
+    echoBuffer.insertMultiple(0, 0.0f, (int)(sampleRate * 2.0)); // 2 Segundos Máximos
     echoWriteIndex = 0;
 
     reverb.setSampleRate(sampleRate);
@@ -83,6 +94,10 @@ void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     // Limpiar salidas inactivas
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
+        
+    // Protección de seguridad para buffers aún no inicializados
+    if (delayBuffer.isEmpty() || echoBuffer.isEmpty() || currentSampleRate <= 0.0)
+        return;
 
     // --- LEER NUESTROS BOTONES ---
     float gainDB = apvts.getRawParameterValue("GAIN")->load();
@@ -151,19 +166,20 @@ void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
                 }
                 
                 // Guardar voz original en el delay buffer circular
-                delayBuffer[writeIndex] = currentSample;
+                size_t bs = delayBuffer.size();
+                delayBuffer.set(writeIndex % bs, currentSample);
 
                 // Leer de cabezal 1
-                int r1_int = (int)readIndex1;
+                size_t r1_int = ((size_t)readIndex1) % bs;
                 float frag1 = delayBuffer[r1_int];
                 
                 // Leer de cabezal 2
-                int r2_int = (int)readIndex2;
+                size_t r2_int = ((size_t)readIndex2) % bs;
                 float frag2 = delayBuffer[r2_int];
                 
                 // Calcular envolvente (Windowing hanning invertido) para evitar clicks
-                float phase1 = std::fmod((float)writeIndex - readIndex1 + delayBuffer.size(), delayBuffer.size()) / grainSizeSamples;
-                float phase2 = std::fmod((float)writeIndex - readIndex2 + delayBuffer.size(), delayBuffer.size()) / grainSizeSamples;
+                float phase1 = std::fmod((float)writeIndex - readIndex1 + (float)bs, (float)bs) / grainSizeSamples;
+                float phase2 = std::fmod((float)writeIndex - readIndex2 + (float)bs, (float)bs) / grainSizeSamples;
                 if (phase1 > 1.0f) phase1 = 1.0f;
                 if (phase2 > 1.0f) phase2 = 1.0f;
                 
@@ -177,7 +193,7 @@ void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
                 readIndex1 += pitchShiftRatio;
                 readIndex2 += pitchShiftRatio;
 
-                int bufferSize = (int)delayBuffer.size();
+                int bufferSize = (int)bs;
                 
                 // Reciclar granos si la cabeza se aleja o alcanza al grabador
                 while (readIndex1 >= bufferSize) readIndex1 -= bufferSize;
@@ -193,21 +209,22 @@ void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
                 // DELAY SIMPLE (Ping Pong/Echo de un cuarto de segundo)
                 if (delayMixVal > 0.0f) {
+                    size_t es = echoBuffer.size();
                     float delayTimeSamples = currentSampleRate * 0.35f; // Eco a 350ms
                     int echoReadIndex = echoWriteIndex - (int)delayTimeSamples;
-                    if (echoReadIndex < 0) echoReadIndex += echoBuffer.size();
+                    while (echoReadIndex < 0) echoReadIndex += es;
 
-                    float delayedSample = echoBuffer[echoReadIndex];
+                    float delayedSample = echoBuffer[echoReadIndex % es];
                     float delayMixLinear = delayMixVal / 100.0f;
 
                     // Agregar señal original al buffer para repetir, con feedback al 40%
-                    echoBuffer[echoWriteIndex] = currentSample + (delayedSample * 0.4f);
+                    echoBuffer.set((int)(echoWriteIndex % es), currentSample + (delayedSample * 0.4f));
                     
                     // Mezclar retraso al principal
                     currentSample += (delayedSample * delayMixLinear);
 
                     echoWriteIndex++;
-                    if (echoWriteIndex >= echoBuffer.size()) echoWriteIndex = 0;
+                    if (echoWriteIndex >= (int)es) echoWriteIndex = 0;
                 }
 
                 // REVERBERACION
@@ -315,23 +332,30 @@ void VozTuneAudioProcessor::setStateInformation (const void* data, int sizeInByt
 
 juce::AudioProcessorValueTreeState::ParameterLayout VozTuneAudioProcessor::createParameterLayout()
 {
-    // Declaración de todos nuestros parámetros (Slider y Dropdowns)
-    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+    // Enable logging
+    juce::File logFile = juce::File::getSpecialLocation(juce::File::userDesktopDirectory).getChildFile("juce_crash_log.txt");
+    juce::Logger::setCurrentLogger(new juce::FileLogger(logFile, "Autotune Startup Log"));
+    juce::Logger::writeToLog("--- Starting createParameterLayout ---");
 
-    // NUEVOS BOTONES PEDIDOS
-    params.push_back(std::make_unique<juce::AudioParameterBool>("BYPASS", "Apagar/Bypass", false));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>("GAIN", "Volumen", -24.0f, 12.0f, 0.0f));
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
-    params.push_back(std::make_unique<juce::AudioParameterFloat>("RETUNE", "Retune Speed", 0.0f, 100.0f, 20.0f));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>("HUMANIZE", "Humanize", 0.0f, 100.0f, 10.0f));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>("REVERB_MIX", "Reverb", 0.0f, 100.0f, 20.0f));
-    params.push_back(std::make_unique<juce::AudioParameterFloat>("DELAY_MIX", "Delay", 0.0f, 100.0f, 0.0f));
+    juce::Logger::writeToLog("Adding BYPASS...");
+    layout.add(std::make_unique<juce::AudioParameterBool>("BYPASS", "Apagar/Bypass", false));
+    juce::Logger::writeToLog("Adding GAIN...");
+    layout.add(std::make_unique<juce::AudioParameterFloat>("GAIN", "Volumen", -24.0f, 12.0f, 0.0f));
 
-    params.push_back(std::make_unique<juce::AudioParameterChoice>("SCALE", "Scale", juce::StringArray{"Major", "Minor", "Chromatic"}, 0));
-    params.push_back(std::make_unique<juce::AudioParameterChoice>("KEY", "Key", juce::StringArray{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}, 0));
-    params.push_back(std::make_unique<juce::AudioParameterChoice>("THEME", "Theme", juce::StringArray{"Tech / Audio Digital", "Sobria / Tecnológica", "Premium / Musical"}, 0));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("RETUNE", "Retune Speed", 0.0f, 100.0f, 20.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("HUMANIZE", "Humanize", 0.0f, 100.0f, 10.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("REVERB_MIX", "Reverb", 0.0f, 100.0f, 20.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("DELAY_MIX", "Delay", 0.0f, 100.0f, 0.0f));
 
-    return { params.begin(), params.end() };
+    layout.add(std::make_unique<juce::AudioParameterChoice>("SCALE", "Scale", juce::StringArray{"Major", "Minor", "Chromatic"}, 0));
+    layout.add(std::make_unique<juce::AudioParameterChoice>("KEY", "Key", juce::StringArray{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}, 0));
+    juce::Logger::writeToLog("Adding THEME...");
+    layout.add(std::make_unique<juce::AudioParameterChoice>("THEME", "Theme", juce::StringArray{"Tech / Audio Digital", "Sobria / Tecnológica", "Premium / Musical"}, 0));
+
+    juce::Logger::writeToLog("--- Finished createParameterLayout ---");
+    return layout;
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

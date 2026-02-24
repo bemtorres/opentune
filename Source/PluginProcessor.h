@@ -56,7 +56,7 @@ private:
     float lastSample = 0.0f;
     
     // Pitch Shifter (Granular Delay Line)
-    std::vector<float> delayBuffer;
+    juce::Array<float> delayBuffer;
     int writeIndex = 0;
     float readIndex1 = 0.0f;
     float readIndex2 = 0.0f;
@@ -71,7 +71,7 @@ private:
     juce::Reverb reverb;
     juce::Reverb::Parameters reverbParams;
     
-    std::vector<float> echoBuffer;
+    juce::Array<float> echoBuffer;
     int echoWriteIndex = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VozTuneAudioProcessor)
