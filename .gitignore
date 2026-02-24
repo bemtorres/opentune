@@ -1,0 +1,42 @@
+# CMake build directories
+build/
+out/
+bin/
+
+# Visual Studio / MSBuild files
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.filters
+
+# JUCE generated items
+JuceLibraryCode/
+JUCE/
+
+# Compiled files
+*.exe
+*.dll
+*.lib
+*.exp
+*.ilk
+*.pdb
+*.vst3
+*.component
+*.a
+
+# Log files and temporary crash dumps
+*.log
+*.err
+build_err.txt
+build_log.txt
+*.ilk
+*.idb
+
+# macOS specific
+.DS_Store
+
+# IDE and Editor directories
+.vscode/
+.idea/
