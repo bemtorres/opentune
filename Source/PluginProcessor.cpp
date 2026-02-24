@@ -5,6 +5,7 @@
 #include <crtdbg.h>
 #endif
 
+// ============================================================
 VozTuneAudioProcessor::VozTuneAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
      : AudioProcessor (BusesProperties()
@@ -19,65 +20,135 @@ VozTuneAudioProcessor::VozTuneAudioProcessor()
 #endif
 {
 #ifdef _WIN32
-    // Redirigir todos los asertos de MSVC a STDERR y evitar que congelen el programa con un Popup.
     _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE | _CRTDBG_MODE_DEBUG);
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
-
-    juce::Logger::writeToLog("VozTuneAudioProcessor::VozTuneAudioProcessor() finished successfully");
+    std::fill(std::begin(analysisBuffer), std::end(analysisBuffer), 0.0f);
+    std::fill(std::begin(ringBuffer),     std::end(ringBuffer),     0.0f);
+    std::fill(std::begin(scopeData),      std::end(scopeData),      0.0f);
 }
 
 VozTuneAudioProcessor::~VozTuneAudioProcessor() {}
 
-const juce::String VozTuneAudioProcessor::getName() const { return JucePlugin_Name; }
-bool VozTuneAudioProcessor::acceptsMidi() const { return false; }
-bool VozTuneAudioProcessor::producesMidi() const { return false; }
-bool VozTuneAudioProcessor::isMidiEffect() const { return false; }
-double VozTuneAudioProcessor::getTailLengthSeconds() const { return 0.0; }
-int VozTuneAudioProcessor::getNumPrograms() { return 1; }
-int VozTuneAudioProcessor::getCurrentProgram() { return 0; }
-void VozTuneAudioProcessor::setCurrentProgram (int index) {}
-const juce::String VozTuneAudioProcessor::getProgramName (int index) { return {}; }
-void VozTuneAudioProcessor::changeProgramName (int index, const juce::String& newName) {}
-
+// ============================================================
 void VozTuneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
-    
-    // Configurar Buffer del Granulador a 1 Segundo (Sobrado)
-    delayBuffer.clearQuick();
-    delayBuffer.insertMultiple(0, 0.0f, (int)sampleRate);
-    writeIndex = 0;
-    
-    // Inicializar cabezas lectoras espaciadas por el tamaño del grano
-    grainSizeSamples = sampleRate * 0.08f; // 80 ms de ventana de voz
-    readIndex1 = 0;
-    readIndex2 = grainSizeSamples * 0.5f; // Desfasada a la mitad para crossfade
 
-    // Instanciar Echo Buffer y Reverb
+    ringWritePos = 0;
+    ringReadPos  = 0.0f;
+    pitchRatio   = 1.0f;
+    robotPhase   = 0.0f;
+    vibratoPhase = 0.0f;
+
+    analysisWritePos    = 0;
+    analysisFrameCount  = 0;
+    detectedPitchHz     = 0.0f;
+    targetPitchHz       = 0.0f;
+
     echoBuffer.clearQuick();
-    echoBuffer.insertMultiple(0, 0.0f, (int)(sampleRate * 2.0)); // 2 Segundos Máximos
+    echoBuffer.insertMultiple(0, 0.0f, (int)(sampleRate * 2.0));
     echoWriteIndex = 0;
 
     reverb.setSampleRate(sampleRate);
+    juce::ignoreUnused(samplesPerBlock);
 }
 
-void VozTuneAudioProcessor::releaseResources()
+void VozTuneAudioProcessor::releaseResources() {}
+
+// ============================================================
+//  Autocorrelacion normalizada (YIN-simple)
+// ============================================================
+float VozTuneAudioProcessor::detectPitchAutocorrelation()
 {
+    int lagMin = (int)(currentSampleRate / 800.0);
+    int lagMax = (int)(currentSampleRate / 70.0);
+    lagMin = juce::jmax(2, lagMin);
+    lagMax = juce::jmin(kAnalysisSize / 2, lagMax);
+
+    // Energia RMS para noise gate
+    float energy = 0.0f;
+    for (int i = 0; i < kAnalysisSize; ++i)
+        energy += analysisBuffer[i] * analysisBuffer[i];
+    if (energy / (float)kAnalysisSize < 0.0002f)
+        return 0.0f;
+
+    float bestCorr = -1.0f;
+    int   bestLag  = lagMin;
+
+    for (int lag = lagMin; lag <= lagMax; ++lag)
+    {
+        double num = 0.0, d1 = 0.0, d2 = 0.0;
+        int n = kAnalysisSize - lag;
+        for (int i = 0; i < n; ++i)
+        {
+            float x = analysisBuffer[(analysisWritePos + i) % kAnalysisSize];
+            float y = analysisBuffer[(analysisWritePos + i + lag) % kAnalysisSize];
+            num += (double)x * y;
+            d1  += (double)x * x;
+            d2  += (double)y * y;
+        }
+        double denom = std::sqrt(d1 * d2);
+        float corr = (denom > 0.0) ? (float)(num / denom) : 0.0f;
+        if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
+    }
+
+    if (bestCorr < 0.6f) return 0.0f;
+    return (float)(currentSampleRate / (double)bestLag);
 }
 
+// ============================================================
+//  Ring buffer lectura con interpolacion lineal
+// ============================================================
+float VozTuneAudioProcessor::readRingLinear(float pos) const
+{
+    int i0 = (int)pos & (kRingSize - 1);
+    int i1 = (i0 + 1) & (kRingSize - 1);
+    float frac = pos - std::floor(pos);
+    return ringBuffer[i0] * (1.0f - frac) + ringBuffer[i1] * frac;
+}
+
+// ============================================================
+//  Snap a la escala
+// ============================================================
+float VozTuneAudioProcessor::snapToScale(float hz, int key, int scale)
+{
+    static const int major[]     = {0,2,4,5,7,9,11};
+    static const int minor[]     = {0,2,3,5,7,8,10};
+    static const int chromatic[] = {0,1,2,3,4,5,6,7,8,9,10,11};
+
+    const int* pat = chromatic;
+    int len = 12;
+    if (scale == 0) { pat = major; len = 7; }
+    if (scale == 1) { pat = minor; len = 7; }
+
+    double midi = freqToMidi(hz);
+    double best = std::round(midi);
+    double bestDist = std::abs(midi - best);
+
+    for (int oct = -2; oct <= 2; ++oct)
+        for (int si = 0; si < len; ++si)
+        {
+            double cand = (double)key + pat[si] + oct * 12.0;
+            double dist = std::abs(midi - cand);
+            if (dist < bestDist) { bestDist = dist; best = cand; }
+        }
+
+    return (float)midiToFreq(best);
+}
+
+// ============================================================
 #ifndef JucePlugin_PreferredChannelConfigurations
-bool VozTuneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+bool VozTuneAudioProcessor::isBusesLayoutSupported (const BusesLayout& l) const
 {
   #if JucePlugin_IsMidiEffect
-    juce::ignoreUnused (layouts);
-    return true;
+    juce::ignoreUnused(l); return true;
   #else
-    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::mono()
-     && layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+    if (l.getMainOutputChannelSet() != juce::AudioChannelSet::mono() &&
+        l.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
         return false;
    #if ! JucePlugin_IsSynth
-    if (layouts.getMainOutputChannelSet() != layouts.getMainInputChannelSet())
+    if (l.getMainOutputChannelSet() != l.getMainInputChannelSet())
         return false;
    #endif
     return true;
@@ -85,276 +156,274 @@ bool VozTuneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) 
 }
 #endif
 
-void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+// ============================================================
+//  PROCESS BLOCK
+// ============================================================
+void VozTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
+                                           juce::MidiBuffer& /*midi*/)
 {
     juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels  = getTotalNumInputChannels();
-    auto totalNumOutputChannels = getTotalNumOutputChannels();
+    auto totalIn  = getTotalNumInputChannels();
+    auto totalOut = getTotalNumOutputChannels();
+    int  N = buffer.getNumSamples();
 
-    // Limpiar salidas inactivas
-    for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
-        buffer.clear (i, 0, buffer.getNumSamples());
-        
-    // Protección de seguridad para buffers aún no inicializados
-    if (delayBuffer.isEmpty() || echoBuffer.isEmpty() || currentSampleRate <= 0.0)
-        return;
+    for (int i = totalIn; i < totalOut; ++i)
+        buffer.clear(i, 0, N);
 
-    // --- LEER NUESTROS BOTONES ---
-    float gainDB = apvts.getRawParameterValue("GAIN")->load();
-    bool bypass = apvts.getRawParameterValue("BYPASS")->load() > 0.5f;
+    if (totalIn == 0) return;
+
+    // ── Leer parametros del APVTS ────────────────────────────
+    float gainDB     = apvts.getRawParameterValue("GAIN")->load();
+    bool  bypass     = apvts.getRawParameterValue("BYPASS")->load() > 0.5f;
+    int   key        = (int)apvts.getRawParameterValue("KEY")->load();
+    int   scale      = (int)apvts.getRawParameterValue("SCALE")->load();
+    float retune     = apvts.getRawParameterValue("RETUNE")->load();
     float gainLinear = juce::Decibels::decibelsToGain(gainDB);
 
-    // Canal Mono de Micrófono (Asumiremos que todo entra por Input 0)
-    if (totalNumInputChannels > 0)
-    {
-        auto* channelData = buffer.getWritePointer(0);
+    // Voice Changer
+    int   voiceModel     = (int)apvts.getRawParameterValue("VOICE_MODEL")->load();
+    float pitchShiftSemi = apvts.getRawParameterValue("PITCH_SHIFT")->load();
 
-        for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
+    // Cargar preset de voz
+    const VoicePreset& preset = kVoicePresets[juce::jlimit(0, kNumVoicePresets-1, voiceModel)];
+
+    // Semitones totales = pitch shift manual + preset offset
+    float totalSemiOffset = pitchShiftSemi + preset.pitchSemitones;
+    float pitchOffsetRatio = std::pow(2.0f, totalSemiOffset / 12.0f);
+
+    auto* inData  = buffer.getReadPointer(0);
+    auto* outData = buffer.getWritePointer(0);
+
+    // ── 1. Alimentar buffer de analisis ──────────────────────
+    for (int s = 0; s < N; ++s)
+    {
+        analysisBuffer[analysisWritePos] = inData[s];
+        analysisWritePos = (analysisWritePos + 1) % kAnalysisSize;
+    }
+    analysisFrameCount += N;
+
+    // ── 2. Deteccion de pitch (cada 256 muestras) ────────────
+    if (!bypass && voiceModel == 0 && analysisFrameCount >= 256)
+    {
+        // Solo activar autotune en modo Normal (voice model 0)
+        // En otros modos el pitch shift es fijo del preset
+        analysisFrameCount = 0;
+        float raw = detectPitchAutocorrelation();
+
+        if (raw > 60.0f && raw < 800.0f)
         {
-            float currentSample = channelData[sample];
+            if (detectedPitchHz < 60.0f)
+                detectedPitchHz = raw;
+            else
+                detectedPitchHz = detectedPitchHz * 0.3f + raw * 0.7f;
 
-            // Aplicar Autotune / Ganancia si NO estamos Bypass (Apagados)
-            if (!bypass && currentSampleRate > 0.0) 
+            float ideal = snapToScale(detectedPitchHz, key, scale);
+            float alpha = (retune < 1.0f) ? 1.0f :
+                1.0f - std::exp(-1.0f / (retune * 0.001f * (float)currentSampleRate / 256.0f));
+            targetPitchHz = targetPitchHz + alpha * (ideal - targetPitchHz);
+
+            if (detectedPitchHz > 60.0f && targetPitchHz > 60.0f)
             {
-                currentSample *= gainLinear;
-                
-                // --- 1. DETECTOR DE PITCH (Mejorado con Noise Gate) ---
-                if (std::abs(currentSample) > 0.005f) // Noise Gate: Ignorar silencio/ruido bajo, previene AutoTune Random
-                {
-                    if (lastSample <= 0.0f && currentSample > 0.0f) // Subida de onda (Zero Crossing)
-                    {
-                        if (framesSinceZero > 0)
-                        {
-                            float estimatedHz = currentSampleRate / (float)framesSinceZero;
-                            // Rango de voz humana aproximado estricto (60hz a 800hz) para evitar errores del algoritmo
-                            if (estimatedHz > 60.0f && estimatedHz < 800.0f) {
-                                // Simple Low-Pass filtro mental para no saltar bruscamente si el medidor se equivoca
-                                currentPitchHz = (currentPitchHz * 0.2f) + (estimatedHz * 0.8f);
-                            }
-                        }
-                        framesSinceZero = 0;
-                    }
-                    else {
-                        framesSinceZero++;
-                        if (framesSinceZero > currentSampleRate) framesSinceZero = 0; // Prevenir desbordamiento si hay pausas
-                    }
-                }
-                lastSample = currentSample;
-
-                // --- 2. SNAP A LA NOTA / ESCALA ---
-                int currentKey = apvts.getRawParameterValue("KEY")->load();
-                int currentScale = apvts.getRawParameterValue("SCALE")->load();
-                float retuneSpeed = apvts.getRawParameterValue("RETUNE")->load(); // 0 a 100ms
-                
-                if (currentPitchHz > 60.0f) {
-                    float idealPitch = snapToScale(currentPitchHz, currentKey, currentScale);
-                    
-                    // Suavizado del Retune Speed con decaimiento exponencial correcto
-                    float smoothing = std::pow(0.5f, 100.0f / (retuneSpeed + 1.0f)); 
-                    if (retuneSpeed < 1.0f) smoothing = 0.0f; // T-Pain instantáneo
-                    
-                    targetPitchHz = (targetPitchHz * smoothing) + (idealPitch * (1.0f - smoothing));
-                }
-
-                // --- 3. PITCH SHIFTER GRANULAR ---
-                float pitchShiftRatio = 1.0f;
-                // Limitar el Ratio para que la voz no "Rompa" (Glitches excesivos si desafinas por mucho)
-                if (currentPitchHz > 60.0f && targetPitchHz > 60.0f) {
-                     pitchShiftRatio = targetPitchHz / currentPitchHz;
-                     if(pitchShiftRatio > 1.5f) pitchShiftRatio = 1.5f; // Limite Capping
-                     if(pitchShiftRatio < 0.6f) pitchShiftRatio = 0.6f;
-                }
-                
-                // Guardar voz original en el delay buffer circular
-                size_t bs = delayBuffer.size();
-                delayBuffer.set(writeIndex % bs, currentSample);
-
-                // Leer de cabezal 1
-                size_t r1_int = ((size_t)readIndex1) % bs;
-                float frag1 = delayBuffer[r1_int];
-                
-                // Leer de cabezal 2
-                size_t r2_int = ((size_t)readIndex2) % bs;
-                float frag2 = delayBuffer[r2_int];
-                
-                // Calcular envolvente (Windowing hanning invertido) para evitar clicks
-                float phase1 = std::fmod((float)writeIndex - readIndex1 + (float)bs, (float)bs) / grainSizeSamples;
-                float phase2 = std::fmod((float)writeIndex - readIndex2 + (float)bs, (float)bs) / grainSizeSamples;
-                if (phase1 > 1.0f) phase1 = 1.0f;
-                if (phase2 > 1.0f) phase2 = 1.0f;
-                
-                float window1 = std::sin(phase1 * juce::MathConstants<float>::pi);
-                float window2 = std::sin(phase2 * juce::MathConstants<float>::pi);
-
-                // Mezcla de grains (Voz Shifteada)
-                currentSample = (frag1 * window1) + (frag2 * window2);
-
-                // Avanzar punteros de lectura basados en el Ratio
-                readIndex1 += pitchShiftRatio;
-                readIndex2 += pitchShiftRatio;
-
-                int bufferSize = (int)bs;
-                
-                // Reciclar granos si la cabeza se aleja o alcanza al grabador
-                while (readIndex1 >= bufferSize) readIndex1 -= bufferSize;
-                while (readIndex2 >= bufferSize) readIndex2 -= bufferSize;
-
-                // Avanzar escirtura
-                writeIndex++;
-                if (writeIndex >= bufferSize) writeIndex = 0;
-
-                // --- 4. EFECTOS (DELAY Y REVERB) ---
-                float delayMixVal = apvts.getRawParameterValue("DELAY_MIX")->load();
-                float reverbMixVal = apvts.getRawParameterValue("REVERB_MIX")->load();
-
-                // DELAY SIMPLE (Ping Pong/Echo de un cuarto de segundo)
-                if (delayMixVal > 0.0f) {
-                    size_t es = echoBuffer.size();
-                    float delayTimeSamples = currentSampleRate * 0.35f; // Eco a 350ms
-                    int echoReadIndex = echoWriteIndex - (int)delayTimeSamples;
-                    while (echoReadIndex < 0) echoReadIndex += es;
-
-                    float delayedSample = echoBuffer[echoReadIndex % es];
-                    float delayMixLinear = delayMixVal / 100.0f;
-
-                    // Agregar señal original al buffer para repetir, con feedback al 40%
-                    echoBuffer.set((int)(echoWriteIndex % es), currentSample + (delayedSample * 0.4f));
-                    
-                    // Mezclar retraso al principal
-                    currentSample += (delayedSample * delayMixLinear);
-
-                    echoWriteIndex++;
-                    if (echoWriteIndex >= (int)es) echoWriteIndex = 0;
-                }
-
-                // REVERBERACION
-                if (reverbMixVal > 0.0f) {
-                    reverbParams.roomSize = 0.8f;
-                    reverbParams.damping = 0.5f;
-                    reverbParams.wetLevel = reverbMixVal / 100.0f;
-                    reverbParams.dryLevel = 1.0f - (reverbParams.wetLevel * 0.5f);
-                    reverb.setParameters(reverbParams);
-                    // (La reverb la aplicaremos en el estéreo al final para evitar arruinar el osciloscopio 1 canal Mono)
-                }
-
+                float r = juce::jlimit(0.5f, 2.0f, targetPitchHz / detectedPitchHz);
+                pitchRatio = pitchRatio * 0.85f + r * 0.15f;
             }
-
-            // Capturar la onda para que el Visualizador (Osciloscopio) pueda dibujarla
-            int index = scopeIndex.load(std::memory_order_relaxed);
-            scopeData[index] = currentSample;
-            scopeIndex.store((index + 1) % 512, std::memory_order_relaxed);
-
-            // Replicar nuestra voz Mono a Sterero (Izquierda y Derecha de los audífonos)
-            for (int channel = 0; channel < totalNumInputChannels; ++channel)
-            {
-                buffer.getWritePointer(channel)[sample] = currentSample;
-            }
+            else pitchRatio = pitchRatio * 0.95f + 1.0f * 0.05f;
         }
-        
-        // PROCESAMIENTO REVERB AL BLOQUE ESTEREO COMPLETO
-        if (!bypass) {
-            float reverbCheck = apvts.getRawParameterValue("REVERB_MIX")->load();
-            if (reverbCheck > 0.0f) {
-                float* const* audioChannels = buffer.getArrayOfWritePointers();
-                if (totalNumInputChannels == 1) {
-                    reverb.processMono(audioChannels[0], buffer.getNumSamples());
-                } else {
-                    reverb.processStereo(audioChannels[0], audioChannels[1], buffer.getNumSamples());
-                }
-            }
+        else
+        {
+            detectedPitchHz = 0.0f;
+            pitchRatio = pitchRatio * 0.98f + 1.0f * 0.02f;
         }
     }
-}
-
-// Implementación matemática del Snapper (Selección de Nota de Escala)
-float VozTuneAudioProcessor::snapToScale(float detectedHz, int currentKey, int currentScale)
-{
-    if (detectedHz <= 0.0f) return detectedHz;
-    
-    // Obtenemos nota decimal
-    double exactMidi = freqToMidi(detectedHz);
-    int roundedMidi = (int)std::round(exactMidi);
-    
-    // Diccionarios Musicales
-    int scaleStepsMajor[7] = { 0, 2, 4, 5, 7, 9, 11 };
-    int scaleStepsMinor[7] = { 0, 2, 3, 5, 7, 8, 10 };
-    int* selectedScale = (currentScale == 0) ? scaleStepsMajor : scaleStepsMinor;
-
-    // Si es cromático (12 notas), empata al Midi más cercano literal
-    if (currentScale == 2) return (float)midiToFreq(roundedMidi);
-
-    // Si hay restricción (Mayor/Menor), forzarla a una nota permitida
-    int closestMidi = -1;
-    int minDistance = 999;
-
-    for (int i = 0; i < 7; ++i)
+    else if (voiceModel != 0)
     {
-        // Calcular que nota del piano es sumada a la base
-        int targetNote = (currentKey + selectedScale[i]) % 12; 
-        
-        // Comparar en la misma octava
-        int octavesToMove = (roundedMidi / 12);
-        int testMidi = (octavesToMove * 12) + targetNote;
-        
-        // Ajustar la nota comprobada si estaba por debajo/encima comparada con 'round'
-        if (std::abs((testMidi - 12) - roundedMidi) < std::abs(testMidi - roundedMidi)) testMidi -= 12;
-        if (std::abs((testMidi + 12) - roundedMidi) < std::abs(testMidi - roundedMidi)) testMidi += 12;
-
-        int dist = std::abs(testMidi - roundedMidi);
-        if (dist < minDistance) {
-            minDistance = dist;
-            closestMidi = testMidi;
-        }
+        analysisFrameCount = 0;
+        // Sin autotune - pitch ratio = 1 (el offset se aplica separado)
+        pitchRatio = 1.0f;
     }
-    
-    return (float)midiToFreq(closestMidi);
+
+    // ── 3. Pitch Shift via ring buffer resampling ─────────────
+    const float kLook = (float)(currentSampleRate * 0.020f);
+    if (ringReadPos < 1.0f && ringWritePos == 0)
+        ringReadPos = (float)(kRingSize - (int)kLook);
+
+    // Ratio final = autotune ratio * preset/manual pitch offset
+    float effectivePitchRatio = pitchRatio * pitchOffsetRatio;
+
+    for (int s = 0; s < N; ++s)
+    {
+        float input = inData[s] * gainLinear;
+        ringBuffer[ringWritePos & (kRingSize-1)] = input;
+        ringWritePos = (ringWritePos + 1) & (kRingSize-1);
+
+        float out = input;
+
+        if (!bypass)
+        {
+            // ── Vibrato LFO ──────────────────────
+            float vibratoMult = 1.0f;
+            if (preset.vibratoRate > 0.0f && preset.vibratoDepth > 0.0f)
+            {
+                vibratoPhase += preset.vibratoRate / (float)currentSampleRate;
+                if (vibratoPhase >= 1.0f) vibratoPhase -= 1.0f;
+                float lfo = std::sin(vibratoPhase * juce::MathConstants<float>::twoPi);
+                vibratoMult = std::pow(2.0f, lfo * preset.vibratoDepth / 12.0f);
+            }
+            else vibratoPhase = 0.0f;
+
+            float finalRatio = effectivePitchRatio * vibratoMult;
+
+            // ── Leer ring buffer (pitch shift) ───
+            out = readRingLinear(ringReadPos);
+            ringReadPos += finalRatio;
+            if (ringReadPos >= (float)kRingSize) ringReadPos -= (float)kRingSize;
+
+            // Control de distancia read-write
+            float dist = (float)ringWritePos - ringReadPos;
+            if (dist < 0.0f) dist += (float)kRingSize;
+            if (dist < kLook * 0.5f) ringReadPos -= 2.0f;
+            else if (dist > kLook * 2.5f) ringReadPos += 2.0f;
+            if (ringReadPos < 0.0f) ringReadPos += (float)kRingSize;
+            if (ringReadPos >= (float)kRingSize) ringReadPos -= (float)kRingSize;
+
+            // ── Ring Modulator (efecto robot) ────
+            if (preset.robotFreq > 0.0f && preset.robotAmount > 0.0f)
+            {
+                robotPhase += preset.robotFreq / (float)currentSampleRate;
+                if (robotPhase >= 1.0f) robotPhase -= 1.0f;
+                float ringMod = std::sin(robotPhase * juce::MathConstants<float>::twoPi);
+                out = out * (1.0f - preset.robotAmount) + out * ringMod * preset.robotAmount;
+            }
+            else robotPhase = 0.0f;
+
+            // ── Distorsion suave (tanh) ───────────
+            if (preset.distortion > 0.0f)
+            {
+                float drive = 1.0f + preset.distortion * 12.0f;
+                float denom = std::tanh(drive);
+                out = std::tanh(out * drive) / (denom > 0.001f ? denom : 0.001f);
+            }
+        }
+        else
+        {
+            out = input;
+        }
+
+        outData[s] = out;
+
+        // Osciloscopio
+        int idx = scopeIndex.load(std::memory_order_relaxed);
+        scopeData[idx] = out;
+        scopeIndex.store((idx + 1) % 512, std::memory_order_relaxed);
+    }
+
+    // Replicar mono → todos los canales
+    for (int ch = 1; ch < totalOut; ++ch)
+        buffer.copyFrom(ch, 0, buffer, 0, 0, N);
+
+    // ── 4. Echo ───────────────────────────────────────────────
+    float delayMixParam = apvts.getRawParameterValue("DELAY_MIX")->load();
+    // Mezcla: si hay preset activo, usar el mas alto de los dos
+    float delayMixVal = (voiceModel > 0)
+        ? juce::jmax(delayMixParam, preset.echoMix)
+        : delayMixParam;
+
+    if (!bypass && delayMixVal > 0.5f && echoBuffer.size() > 0)
+    {
+        int es = echoBuffer.size();
+        float dt = (float)currentSampleRate * 0.35f;
+        float dm = delayMixVal / 100.0f;
+
+        for (int s = 0; s < N; ++s)
+        {
+            int ri = echoWriteIndex - (int)dt;
+            while (ri < 0) ri += es;
+            float delayed = echoBuffer[ri % es];
+            float dry = outData[s];
+            echoBuffer.set(echoWriteIndex % es, dry + delayed * 0.4f);
+            outData[s] = dry + delayed * dm;
+            echoWriteIndex = (echoWriteIndex + 1) % es;
+        }
+        for (int ch = 1; ch < totalOut; ++ch)
+            buffer.copyFrom(ch, 0, buffer, 0, 0, N);
+    }
+
+    // ── 5. Reverb ─────────────────────────────────────────────
+    float reverbParam = apvts.getRawParameterValue("REVERB_MIX")->load();
+    float reverbVal = (voiceModel > 0)
+        ? juce::jmax(reverbParam, preset.reverbMix)
+        : reverbParam;
+
+    if (!bypass && reverbVal > 0.5f)
+    {
+        reverbParams.roomSize  = 0.8f;
+        reverbParams.damping   = 0.5f;
+        reverbParams.wetLevel  = reverbVal / 100.0f;
+        reverbParams.dryLevel  = 1.0f - reverbParams.wetLevel * 0.5f;
+        reverb.setParameters(reverbParams);
+
+        float* const* ch = buffer.getArrayOfWritePointers();
+        if (totalOut == 1) reverb.processMono(ch[0], N);
+        else    reverb.processStereo(ch[0], ch[1], N);
+    }
 }
 
-bool VozTuneAudioProcessor::hasEditor() const { return true; }
-juce::AudioProcessorEditor* VozTuneAudioProcessor::createEditor() { return new VozTuneAudioProcessorEditor (*this); }
+// ============================================================
+//  Boilerplate
+// ============================================================
+bool VozTuneAudioProcessor::hasEditor() const  { return true; }
+juce::AudioProcessorEditor* VozTuneAudioProcessor::createEditor() { return new VozTuneAudioProcessorEditor(*this); }
+const juce::String VozTuneAudioProcessor::getName() const { return JucePlugin_Name; }
+bool VozTuneAudioProcessor::acceptsMidi()  const { return false; }
+bool VozTuneAudioProcessor::producesMidi() const { return false; }
+bool VozTuneAudioProcessor::isMidiEffect() const { return false; }
+double VozTuneAudioProcessor::getTailLengthSeconds() const { return 0.0; }
+int VozTuneAudioProcessor::getNumPrograms()    { return 1; }
+int VozTuneAudioProcessor::getCurrentProgram() { return 0; }
+void VozTuneAudioProcessor::setCurrentProgram(int) {}
+const juce::String VozTuneAudioProcessor::getProgramName(int) { return {}; }
+void VozTuneAudioProcessor::changeProgramName(int, const juce::String&) {}
 
-void VozTuneAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+void VozTuneAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
 {
-    // Guardar estado de knobs
-    auto state = apvts.copyState();
-    std::unique_ptr<juce::XmlElement> xml (state.createXml());
-    copyXmlToBinary (*xml, destData);
+    auto xml = apvts.copyState().createXml();
+    copyXmlToBinary(*xml, dest);
 }
-
-void VozTuneAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+void VozTuneAudioProcessor::setStateInformation(const void* data, int size)
 {
-    // Cargar estado de knobs guardado
-    std::unique_ptr<juce::XmlElement> xmlState (getXmlFromBinary (data, sizeInBytes));
-    if (xmlState.get() != nullptr)
-        if (xmlState->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
+    auto xml = getXmlFromBinary(data, size);
+    if (xml && xml->hasTagName(apvts.state.getType()))
+        apvts.replaceState(juce::ValueTree::fromXml(*xml));
 }
 
+// ============================================================
+//  Parametros
+// ============================================================
 juce::AudioProcessorValueTreeState::ParameterLayout VozTuneAudioProcessor::createParameterLayout()
 {
-    // Enable logging
-    juce::File logFile = juce::File::getSpecialLocation(juce::File::userDesktopDirectory).getChildFile("juce_crash_log.txt");
-    juce::Logger::setCurrentLogger(new juce::FileLogger(logFile, "Autotune Startup Log"));
-    juce::Logger::writeToLog("--- Starting createParameterLayout ---");
-
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
-    juce::Logger::writeToLog("Adding BYPASS...");
-    layout.add(std::make_unique<juce::AudioParameterBool>("BYPASS", "Apagar/Bypass", false));
-    juce::Logger::writeToLog("Adding GAIN...");
-    layout.add(std::make_unique<juce::AudioParameterFloat>("GAIN", "Volumen", -24.0f, 12.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterBool> ("BYPASS",    "Bypass",      false));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("GAIN",      "Volumen",     -24.0f, 12.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("RETUNE",    "Retune Speed",0.0f, 200.0f, 30.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("HUMANIZE",  "Humanize",    0.0f, 100.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("REVERB_MIX","Reverb",      0.0f, 100.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("DELAY_MIX", "Delay",       0.0f, 100.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("PITCH_SHIFT","Pitch Shift",-24.0f, 24.0f, 0.0f));
 
-    layout.add(std::make_unique<juce::AudioParameterFloat>("RETUNE", "Retune Speed", 0.0f, 100.0f, 20.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>("HUMANIZE", "Humanize", 0.0f, 100.0f, 10.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>("REVERB_MIX", "Reverb", 0.0f, 100.0f, 20.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>("DELAY_MIX", "Delay", 0.0f, 100.0f, 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterChoice>("SCALE", "Scale",
+        juce::StringArray{"Mayor", "Menor", "Cromatica"}, 0));
+    layout.add(std::make_unique<juce::AudioParameterChoice>("KEY", "Key",
+        juce::StringArray{"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"}, 0));
+    layout.add(std::make_unique<juce::AudioParameterChoice>("THEME", "Theme",
+        juce::StringArray{"Tech / Audio Digital","Sobria / Tecnologica","Premium / Musical"}, 0));
 
-    layout.add(std::make_unique<juce::AudioParameterChoice>("SCALE", "Scale", juce::StringArray{"Major", "Minor", "Chromatic"}, 0));
-    layout.add(std::make_unique<juce::AudioParameterChoice>("KEY", "Key", juce::StringArray{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}, 0));
-    juce::Logger::writeToLog("Adding THEME...");
-    layout.add(std::make_unique<juce::AudioParameterChoice>("THEME", "Theme", juce::StringArray{"Tech / Audio Digital", "Sobria / Tecnológica", "Premium / Musical"}, 0));
+    // 20 Voice Models
+    juce::StringArray voiceNames;
+    for (int i = 0; i < kNumVoicePresets; ++i)
+        voiceNames.add(kVoicePresets[i].name);
+    layout.add(std::make_unique<juce::AudioParameterChoice>("VOICE_MODEL","Voice Model", voiceNames, 0));
 
-    juce::Logger::writeToLog("--- Finished createParameterLayout ---");
     return layout;
 }
 
